@@ -76,6 +76,10 @@ def table(df, pct=(), money=(), num=(), dec=2, height=None):
     st.dataframe(sty, width="stretch", **kw)
 
 
+def _cl(v, lo, hi):
+    return float(min(max(v, lo), hi))
+
+
 def pct(x, d=1):
     return "–" if x is None or not np.isfinite(x) else f"{x:.{d}%}"
 
@@ -226,7 +230,7 @@ VOLS = R.std() * np.sqrt(E.TD)
 
 
 def research_scores():
-    z = lambda s: (s - s.mean()) / (s.std() if s.std() > 0 else 1)
+    z = lambda s: ((s - s.mean()) / (s.std() if s.std() > 0 else 1)).fillna(0)
     up = VAL["Upside"].reindex(H).fillna(0).clip(-0.5, 0.8)
     conv = pd.Series({t: ss.conviction.get(t, 3) for t in H}, dtype=float)
     roe = INFO["returnOnEquity"].reindex(H).fillna(INFO["returnOnEquity"].median()).clip(-0.2, 1.0)
@@ -380,10 +384,12 @@ def page_ips():
 def page_macro():
     header(2, "Macroeconomic & Financial Market Analysis", 10,
            "If your macroeconomic outlook is incorrect, how vulnerable will your portfolio be?")
-    st.caption("Live data from FRED (Federal Reserve Bank of St. Louis). Values update each time the app is run.")
+    st.caption("Live data from FRED (Federal Reserve Bank of St. Louis), with BLS and Yahoo Finance as back-up "
+               "sources for some series. Values update each time the app is run.")
     data = {k: c_fred(sid) for k, sid in E.FRED_SERIES.items()}
     if all(len(v) == 0 for v in data.values()):
-        st.error("FRED could not be reached. Macro charts need an internet connection.")
+        st.error("FRED could not be reached from the server, and no back-up source answered. Add a free FRED API key "
+                 "as the secret FRED_API_KEY in the app settings. Details: " + "; ".join(list(E.FRED_ERRORS.values())[:1]))
     # derived series
     yoy = lambda s: (s / s.shift(12) - 1) * 100 if len(s) else s
     derived = {
@@ -717,7 +723,8 @@ def page_company():
     c = st.columns(6)
     c[0].metric("Price", f"${row.get('currentPrice', np.nan):,.2f}")
     c[1].metric("Market cap", f"${(row.get('marketCap') or 0) / 1e9:,.0f}bn")
-    c[2].metric("Forward P/E", f"{row.get('forwardPE', np.nan):.1f}")
+    _pe = row.get("forwardPE") if pd.notna(row.get("forwardPE")) else row.get("trailingPE")
+    c[2].metric("P/E", f"{_pe:.1f}" if pd.notna(_pe) else "–")
     c[3].metric("ROE", pct(row.get("returnOnEquity")))
     c[4].metric("Beta", f"{row.get('beta', np.nan):.2f}")
     c[5].metric("Valuation", VAL.loc[t, "Conclusion"] if t in VAL.index else "–",
@@ -879,11 +886,11 @@ def page_valuation():
     a = assumptions(t)
     row = INFO.loc[t]
     c = st.columns(5)
-    wacc = c[0].number_input("WACC %", 4.0, 16.0, a["wacc"] * 100, 0.1, key=f"w_{t}") / 100
-    g1 = c[1].number_input("Stage-1 growth %", -10.0, 40.0, a["g1"] * 100, 0.5, key=f"g1_{t}") / 100
-    gt = c[2].number_input("Terminal growth %", 0.0, 5.0, a["g_term"] * 100, 0.1, key=f"gt_{t}") / 100
-    pem = c[3].number_input("Target P/E", 3.0, 100.0, float(a["pe_mult"]) if np.isfinite(a["pe_mult"]) else 20.0, 0.5, key=f"pe_{t}")
-    evm = c[4].number_input("Target EV/EBITDA", 2.0, 60.0, float(a["ev_mult"]) if np.isfinite(a["ev_mult"]) else 14.0, 0.5, key=f"ev_{t}")
+    wacc = c[0].number_input("WACC %", 4.0, 16.0, _cl(a["wacc"] * 100, 4.0, 16.0), 0.1, key=f"w_{t}") / 100
+    g1 = c[1].number_input("Stage-1 growth %", -10.0, 40.0, _cl(a["g1"] * 100, -10.0, 40.0), 0.5, key=f"g1_{t}") / 100
+    gt = c[2].number_input("Terminal growth %", 0.0, 5.0, _cl(a["g_term"] * 100, 0.0, 5.0), 0.1, key=f"gt_{t}") / 100
+    pem = c[3].number_input("Target P/E", 3.0, 100.0, _cl(a["pe_mult"], 3.0, 100.0) if np.isfinite(a["pe_mult"]) else 20.0, 0.5, key=f"pe_{t}")
+    evm = c[4].number_input("Target EV/EBITDA", 2.0, 60.0, _cl(a["ev_mult"], 2.0, 60.0) if np.isfinite(a["ev_mult"]) else 14.0, 0.5, key=f"ev_{t}")
     ss.val_over[t] = {"wacc": wacc, "g1": g1, "g_term": gt, "pe_mult": pem, "ev_mult": evm}
     a = assumptions(t)
     st.markdown(f"<span class='note'>Cost of equity (CAPM) = {rf:.2%} + β {row.get('beta') or 1:.2f} × ERP {erp:.2%} = "
@@ -1407,7 +1414,7 @@ def page_committee():
     top3 = wf.sort_values(ascending=False).head(3)
     top3_loss = (top3 * -0.30).sum()
     avg_corr = (R.corr().values.sum() - len(H)) / (len(H) * (len(H) - 1))
-    weakest = VAL["Upside"].reindex(H).idxmin()
+    weakest = VAL["Upside"].reindex(H).fillna(np.inf).idxmin()
     riskiest = (wf * VOLS.reindex(H)).idxmax()
     mv = METRICS["C - Min variance"]
     hints = {
@@ -1443,7 +1450,7 @@ def page_data():
 |---|---|---|
 | Prices (dividend-adjusted), volume | Yahoo Finance via `yfinance` | daily, {R.index[0]:%d %b %Y} – {R.index[-1]:%d %b %Y} |
 | Benchmark | `{BENCH}` (S&P 500 Total Return; SPY fallback) | |
-| Fundamentals & statements | Yahoo Finance (company filings) | snapshot at run time; cross-check with SEC EDGAR |
+| Fundamentals & statements | Yahoo Finance ({E.INFO_SOURCE["mode"]}) | snapshot at run time; cross-check with SEC EDGAR |
 | Macro data | FRED, Federal Reserve Bank of St. Louis | {len(E.FRED_SERIES)} series |
 | Sector proxies | SPDR sector ETFs (XLK, XLF, …) | stress tests & historical proxies |""")
     st.subheader("Key assumptions & limitations")

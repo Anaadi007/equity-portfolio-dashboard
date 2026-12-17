@@ -114,21 +114,172 @@ INFO_FIELDS = [
 ]
 
 
-def _one_info(t):
-    import yfinance as yf
+NAMES = {
+    "AAPL": "Apple", "MSFT": "Microsoft", "NVDA": "NVIDIA", "AVGO": "Broadcom", "ORCL": "Oracle",
+    "CRM": "Salesforce", "ADBE": "Adobe", "AMD": "Advanced Micro Devices", "CSCO": "Cisco Systems",
+    "ACN": "Accenture", "TXN": "Texas Instruments", "INTC": "Intel", "GOOGL": "Alphabet", "META": "Meta Platforms",
+    "NFLX": "Netflix", "DIS": "Walt Disney", "TMUS": "T-Mobile US", "VZ": "Verizon", "T": "AT&T",
+    "JPM": "JPMorgan Chase", "BAC": "Bank of America", "GS": "Goldman Sachs", "MS": "Morgan Stanley",
+    "V": "Visa", "MA": "Mastercard", "BRK-B": "Berkshire Hathaway", "AXP": "American Express",
+    "BLK": "BlackRock", "LLY": "Eli Lilly", "JNJ": "Johnson & Johnson", "UNH": "UnitedHealth Group",
+    "ABBV": "AbbVie", "MRK": "Merck", "PFE": "Pfizer", "TMO": "Thermo Fisher Scientific",
+    "ISRG": "Intuitive Surgical", "AMGN": "Amgen", "AMZN": "Amazon", "TSLA": "Tesla", "HD": "Home Depot",
+    "MCD": "McDonald's", "NKE": "Nike", "LOW": "Lowe's", "BKNG": "Booking Holdings", "SBUX": "Starbucks",
+    "PG": "Procter & Gamble", "KO": "Coca-Cola", "PEP": "PepsiCo", "COST": "Costco", "WMT": "Walmart",
+    "PM": "Philip Morris International", "MDLZ": "Mondelez", "XOM": "Exxon Mobil", "CVX": "Chevron",
+    "COP": "ConocoPhillips", "EOG": "EOG Resources", "SLB": "SLB", "CAT": "Caterpillar", "GE": "GE Aerospace",
+    "HON": "Honeywell", "UNP": "Union Pacific", "RTX": "RTX", "DE": "Deere & Company", "ETN": "Eaton",
+    "LMT": "Lockheed Martin", "NEE": "NextEra Energy", "DUK": "Duke Energy", "SO": "Southern Company",
+    "AEP": "American Electric Power", "LIN": "Linde", "SHW": "Sherwin-Williams", "APD": "Air Products",
+    "FCX": "Freeport-McMoRan", "PLD": "Prologis", "AMT": "American Tower",
+}
+
+INFO_ERRORS = {}
+INFO_SOURCE = {"mode": "quote feed"}
+
+
+def _num(x):
     try:
-        info = yf.Ticker(t).info or {}
+        x = float(x)
+        return x if np.isfinite(x) else np.nan
     except Exception:
-        info = {}
-    row = {k: info.get(k) for k in INFO_FIELDS}
-    row["ticker"] = t
-    return row
+        return np.nan
+
+
+def _stmt_val(df, names, i=0):
+    """i-th most recent value of the first row name found in a yfinance statement."""
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        return np.nan
+    for n in names:
+        if n in df.index:
+            s = pd.to_numeric(df.loc[[n]].iloc[0], errors="coerce").dropna()
+            s.index = pd.to_datetime(s.index)
+            s = s.sort_index(ascending=False)
+            if len(s) > i:
+                return float(s.iloc[i])
+    return np.nan
+
+
+def _div(a, b, positive_b=True):
+    if not (np.isfinite(a) and np.isfinite(b)) or b == 0 or (positive_b and b < 0):
+        return np.nan
+    return a / b
+
+
+def _quote_info(tk):
+    try:
+        info = tk.info or {}
+    except Exception as e:
+        INFO_ERRORS["quote feed"] = str(e)[:160]
+        return {}
+    return info if (info.get("currentPrice") or info.get("regularMarketPrice")) else {}
+
+
+def _fallback_info(t, tk, price, avg_vol, beta):
+    """Same fields as the quote feed, built from annual statements, dividends and prices.
+    Used when Yahoo rejects the quote feed (common on cloud servers)."""
+    inc = bal = cf = pd.DataFrame()
+    try:
+        inc, bal, cf = tk.income_stmt, tk.balance_sheet, tk.cashflow
+    except Exception as e:
+        INFO_ERRORS["statements"] = str(e)[:160]
+    g = _stmt_val
+    rev = ["Total Revenue", "Operating Revenue"]
+    ni_n = ["Net Income", "Net Income Common Stockholders"]
+    eps_n = ["Diluted EPS", "Basic EPS"]
+    rev0, rev1 = g(inc, rev), g(inc, rev, 1)
+    ni0 = g(inc, ni_n)
+    eps0, eps1 = g(inc, eps_n), g(inc, eps_n, 1)
+    gp = g(inc, ["Gross Profit"])
+    opinc = g(inc, ["Operating Income", "EBIT"])
+    ebitda = g(inc, ["EBITDA", "Normalized EBITDA"])
+    if not np.isfinite(ebitda):
+        ebitda = g(inc, ["EBIT"]) + g(cf, ["Depreciation And Amortization", "Depreciation Amortization Depletion"])
+    eq = g(bal, ["Stockholders Equity", "Common Stock Equity"])
+    assets = g(bal, ["Total Assets"])
+    debt = g(bal, ["Total Debt"])
+    debt = 0.0 if not np.isfinite(debt) else debt
+    cash = g(bal, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"])
+    cash = 0.0 if not np.isfinite(cash) else cash
+    ca, cl = g(bal, ["Current Assets"]), g(bal, ["Current Liabilities"])
+    shares = g(bal, ["Ordinary Shares Number", "Share Issued"])
+    if not np.isfinite(shares):
+        shares = g(inc, ["Diluted Average Shares", "Basic Average Shares"])
+    ocf = g(cf, ["Operating Cash Flow"])
+    fcf = g(cf, ["Free Cash Flow"])
+    if not np.isfinite(fcf):
+        fcf = ocf + g(cf, ["Capital Expenditure"])
+    if not np.isfinite(eps0):
+        eps0 = _div(ni0, shares)
+    dps = np.nan
+    try:
+        d = tk.dividends
+        if d is not None and len(d):
+            d.index = pd.to_datetime(d.index, utc=True).tz_localize(None)
+            dps = float(d[d.index >= pd.Timestamp.today() - pd.Timedelta(days=365)].sum())
+        else:
+            dps = 0.0
+    except Exception as e:
+        INFO_ERRORS["dividends"] = str(e)[:160]
+    mcap = price * shares if np.isfinite(price) and np.isfinite(shares) else np.nan
+    pe = _div(price, eps0)
+    eg = _div(eps0, eps1) - 1 if np.isfinite(_div(eps0, eps1)) else np.nan
+    return {
+        "shortName": NAMES.get(t, t), "sector": UNIVERSE.get(t), "industry": None,
+        "marketCap": mcap, "currentPrice": price, "trailingPE": pe, "forwardPE": np.nan,
+        "priceToBook": _div(mcap, eq), "enterpriseToEbitda": _div(mcap + debt - cash, ebitda),
+        "returnOnEquity": _div(ni0, eq), "returnOnAssets": _div(ni0, assets),
+        "revenueGrowth": _div(rev0, rev1) - 1 if np.isfinite(_div(rev0, rev1)) else np.nan,
+        "earningsGrowth": eg,
+        "debtToEquity": _div(debt, eq) * 100,  # quote-feed convention: percent
+        "currentRatio": _div(ca, cl), "freeCashflow": fcf, "operatingCashflow": ocf,
+        "trailingAnnualDividendYield": _div(dps, price), "dividendRate": dps,
+        "payoutRatio": _div(dps * shares, ni0) if np.isfinite(dps) else np.nan,
+        "beta": beta, "averageVolume": avg_vol, "sharesOutstanding": shares,
+        "totalDebt": debt, "totalCash": cash, "ebitda": ebitda, "trailingEps": eps0, "forwardEps": np.nan,
+        "trailingPegRatio": _div(pe, eg * 100) if np.isfinite(eg) and eg > 0 else np.nan,
+        "bookValue": _div(eq, shares), "profitMargins": _div(ni0, rev0),
+        "operatingMargins": _div(opinc, rev0), "grossMargins": _div(gp, rev0), "totalRevenue": rev0,
+        "longBusinessSummary": None, "enterpriseValue": mcap + debt - cash,
+        "targetMeanPrice": np.nan, "fiftyTwoWeekHigh": np.nan, "fiftyTwoWeekLow": np.nan,
+    }
 
 
 def load_info(tickers):
-    """Snapshot fundamentals for many tickers (threaded)."""
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        rows = list(ex.map(_one_info, tickers))
+    """Snapshot fundamentals for many tickers. Uses Yahoo's quote feed when it answers,
+    otherwise rebuilds every field from statements, dividends and price history."""
+    import yfinance as yf
+    tickers = list(tickers)
+    start = (pd.Timestamp.today() - pd.Timedelta(days=400)).strftime("%Y-%m-%d")
+    try:
+        px, vol = load_prices(tickers + ["SPY"], start)
+    except Exception as e:
+        INFO_ERRORS["prices"] = str(e)[:160]
+        px, vol = pd.DataFrame(), None
+    r = px.pct_change()
+    mkt = r["SPY"] if "SPY" in r else None
+    use_quote = bool(tickers) and bool(_quote_info(yf.Ticker(tickers[0])))
+    INFO_SOURCE["mode"] = "quote feed" if use_quote else "statements fallback"
+
+    def one(t):
+        tk = yf.Ticker(t)
+        price = _num(px[t].dropna().iloc[-1]) if t in px and px[t].notna().any() else np.nan
+        avg_vol = _num(vol[t].iloc[-63:].mean()) if vol is not None and t in vol else np.nan
+        beta = np.nan
+        if mkt is not None and t in r:
+            d = pd.concat([r[t], mkt], axis=1).dropna()
+            if len(d) > 60 and d.iloc[:, 1].var() > 0:
+                beta = float(np.cov(d.iloc[:, 0], d.iloc[:, 1])[0, 1] / d.iloc[:, 1].var())
+        info = _quote_info(tk) if use_quote else {}
+        if info:
+            row = {k: info.get(k) for k in INFO_FIELDS}
+        else:
+            row = _fallback_info(t, tk, price, avg_vol, beta)
+        row["ticker"] = t
+        return row
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        rows = list(ex.map(one, tickers))
     df = pd.DataFrame(rows).set_index("ticker")
     num_cols = [c for c in df.columns if c not in
                 ("shortName", "sector", "industry", "longBusinessSummary")]
@@ -177,16 +328,96 @@ FRED_SERIES = {
 }
 
 
-def load_fred(series_id, start="2015-01-01"):
+FRED_ERRORS = {}
+FRED_SOURCE = {}
+_FRED_STATE = {"csv_down": False}
+YAHOO_PROXY = {"DGS10": "^TNX", "DTB3": "^IRX", "VIXCLS": "^VIX"}
+BLS_SERIES = {"CPIAUCSL": "CUSR0000SA0", "UNRATE": "LNS14000000",
+              "PAYEMS": "CES0000000001", "CES0500000003": "CES0500000003"}
+_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36", "Accept": "text/csv,*/*"}
+
+
+def _fred_csv(series_id, start):
     import requests
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start}"
-    r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    if _FRED_STATE["csv_down"]:
+        raise RuntimeError("skipped (FRED unreachable earlier)")
+    try:
+        r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}",
+                         timeout=20, headers=_UA)
+        r.raise_for_status()
+        df = pd.read_csv(io.StringIO(r.text))
+    except Exception:
+        _FRED_STATE["csv_down"] = True
+        raise
+    s = pd.Series(pd.to_numeric(df.iloc[:, 1], errors="coerce").values,
+                  index=pd.to_datetime(df.iloc[:, 0])).dropna()
+    return s.loc[start:]
+
+
+def _fred_api(series_id, start):
+    import os
+    import requests
+    key = os.environ.get("FRED_API_KEY")
+    if not key:
+        raise RuntimeError("no FRED_API_KEY secret set")
+    r = requests.get("https://api.stlouisfed.org/fred/series/observations", timeout=20,
+                     params={"series_id": series_id, "api_key": key, "file_type": "json",
+                             "observation_start": start})
     r.raise_for_status()
-    df = pd.read_csv(io.StringIO(r.text))
-    df.columns = ["date", "value"]
-    df["date"] = pd.to_datetime(df["date"])
-    df["value"] = pd.to_numeric(df["value"], errors="coerce")
-    return df.dropna().set_index("date")["value"]
+    obs = r.json()["observations"]
+    return pd.Series({pd.Timestamp(o["date"]): pd.to_numeric(o["value"], errors="coerce")
+                      for o in obs}).dropna().sort_index()
+
+
+def _bls(series_id, start):
+    import requests
+    today = pd.Timestamp.today()
+    y0 = max(int(start[:4]), today.year - 9)
+    r = requests.post("https://api.bls.gov/publicAPI/v1/timeseries/data/", timeout=20,
+                      json={"seriesid": [BLS_SERIES[series_id]], "startyear": str(y0),
+                            "endyear": str(today.year)})
+    r.raise_for_status()
+    out = {}
+    for d in r.json()["Results"]["series"][0]["data"]:
+        if d["period"].startswith("M") and d["period"] != "M13":
+            v = pd.to_numeric(d["value"], errors="coerce")
+            if np.isfinite(v):
+                out[pd.Timestamp(f"{d['year']}-{d['period'][1:]}-01")] = float(v)
+    return pd.Series(out).sort_index()
+
+
+def _yahoo(series_id, start):
+    import yfinance as yf
+    df = yf.download(YAHOO_PROXY[series_id], start=start, progress=False, auto_adjust=False)
+    s = df["Close"]
+    if isinstance(s, pd.DataFrame):
+        s = s.iloc[:, 0]
+    s.index = pd.to_datetime(s.index).tz_localize(None)
+    return s.dropna()
+
+
+def load_fred(series_id, start="2015-01-01"):
+    """FRED series with back-ups: FRED CSV, FRED API (FRED_API_KEY secret), BLS for
+    CPI/jobs/wages, Yahoo Finance for 10Y yield, 3M bill and VIX."""
+    sources = [_fred_csv, _fred_api]
+    if series_id in BLS_SERIES:
+        sources.append(_bls)
+    if series_id in YAHOO_PROXY:
+        sources.append(_yahoo)
+    errs = []
+    for fn in sources:
+        try:
+            s = fn(series_id, start)
+            if len(s):
+                FRED_SOURCE[series_id] = fn.__name__.strip("_")
+                FRED_ERRORS.pop(series_id, None)
+                return s
+            errs.append(f"{fn.__name__.strip('_')}: empty")
+        except Exception as e:
+            errs.append(f"{fn.__name__.strip('_')}: {str(e)[:100]}")
+    FRED_ERRORS[series_id] = " | ".join(errs)
+    raise RuntimeError(FRED_ERRORS[series_id])
 
 
 # --------------------------------------------------------------------------

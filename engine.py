@@ -224,8 +224,11 @@ def _fallback_info(t, tk, price, avg_vol, beta):
     mcap = price * shares if np.isfinite(price) and np.isfinite(shares) else np.nan
     pe = _div(price, eps0)
     eg = _div(eps0, eps1) - 1 if np.isfinite(_div(eps0, eps1)) else np.nan
+    if not np.isfinite(eg):
+        ni1 = g(inc, ni_n, 1)
+        eg = _div(ni0, ni1) - 1 if np.isfinite(_div(ni0, ni1)) else np.nan
     return {
-        "shortName": NAMES.get(t, t), "sector": UNIVERSE.get(t), "industry": None,
+        "shortName": NAMES.get(t, t), "sector": UNIVERSE.get(t), "industry": "US large cap",
         "marketCap": mcap, "currentPrice": price, "trailingPE": pe, "forwardPE": np.nan,
         "priceToBook": _div(mcap, eq), "enterpriseToEbitda": _div(mcap + debt - cash, ebitda),
         "returnOnEquity": _div(ni0, eq), "returnOnAssets": _div(ni0, assets),
